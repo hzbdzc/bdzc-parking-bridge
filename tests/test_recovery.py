@@ -1,4 +1,4 @@
-"""HTTP 启动、守护重试及 Windows 启动器的回归测试。"""
+"""HTTP 启动、守护重试的回归测试。"""
 
 import asyncio
 import json
@@ -12,7 +12,6 @@ import pytest
 from starlette.requests import Request
 
 from bdzc_parking import http_server as http
-from bdzc_parking import launcher
 from bdzc_parking.config import AppConfig
 from helpers import free_tcp_port, wait_until
 
@@ -44,7 +43,9 @@ def test_start_recovers_after_port_conflict(tmp_path, monkeypatch):
             assert server.get_control_snapshot()["primary_action"] == "stop"
             assert server.get_lifecycle_snapshot()["retry_pending"]
         assert wait_until(lambda: server.is_running, timeout_seconds=10)
-        life = launcher._status(port)
+        ok, error, status = http._probe_status(port)
+        assert ok, error
+        life = status["http_server"]["lifecycle"]
         assert life["process_pid"] == server.get_lifecycle_snapshot()["process_pid"]
         assert life["parent_pid"] == os.getpid()
         assert not server.get_lifecycle_snapshot()["retry_pending"]
@@ -137,73 +138,3 @@ def test_foreign_pid_never_receives_shutdown(tmp_path, monkeypatch):
     monkeypatch.setattr(http, "_request_json", foreign)
     _server(tmp_path)._request_child_stop(1888, 234)
     assert methods == ["GET"]
-
-
-def test_bat_refuses_unreleased_port(monkeypatch):
-    """检查端口无法独占时启动器不会调用 Popen。"""
-    monkeypatch.setattr(launcher.time, "monotonic", iter([0, 60]).__next__)
-    monkeypatch.setattr(launcher, "_inspect", lambda port: {"gui": [], "listeners": [345]})
-    with pytest.raises(RuntimeError, match="未释放"):
-        launcher._wait_free(1888, True)
-
-
-def test_bat_checks_real_bind():
-    """即使进程查询结果过时，独占测试仍能发现被占用的端口。"""
-    with socket.socket() as other:
-        other.bind(("0.0.0.0", 0))
-        other.listen()
-        port = other.getsockname()[1]
-        with pytest.raises(OSError):
-            launcher._verify_bind(port)
-    launcher._verify_bind(port)
-
-
-def test_bat_manual_mode_without_config(tmp_path, monkeypatch):
-    """首次使用默认配置时允许 GUI 打开，不能等待尚未手动启动的 HTTP。"""
-    monkeypatch.chdir(tmp_path)
-    executable = tmp_path / ".venv/Scripts/pythonw.exe"
-    executable.parent.mkdir(parents=True)
-    executable.touch()
-    monkeypatch.setattr(launcher, "_inspect", lambda *a, **kw: {"gui": [], "listeners": []})
-    calls = []
-    monkeypatch.setattr(launcher.subprocess, "Popen", lambda args, **kw: calls.append(args) or SimpleNamespace(pid=1))
-    launcher._launch(False)
-    assert calls == [[str(executable), "-m", "bdzc_parking"]]
-
-
-def test_launcher_check_only_never_stops_gui(tmp_path, monkeypatch):
-    """诊断命令仅读取状态，不能请求退出或启动另一个 GUI。"""
-    monkeypatch.chdir(tmp_path)
-    executable = tmp_path / ".venv/Scripts/pythonw.exe"
-    executable.parent.mkdir(parents=True)
-    executable.touch()
-    calls = []
-
-    def inspect(port, *, stop):
-        """记录是否发送了退出事件。"""
-        calls.append(stop)
-        return {"gui": [82], "listeners": [83]}
-
-    monkeypatch.setattr(launcher, "_inspect", inspect)
-    monkeypatch.setattr(launcher, "_status", lambda port: {"process_pid": 83})
-    launcher._launch(True)
-    assert calls == [False]
-
-
-def test_launcher_waits_for_matching_owner(monkeypatch):
-    """旧 PID 的成功响应不得冒充新的监听者。"""
-    owners = iter([55, 77])
-    seen = []
-
-    def inspect(port):
-        """模拟端口从旧实例切换到新实例。"""
-        pid = next(owners)
-        seen.append(pid)
-        return {"gui": [33, 44], "listeners": [pid]}
-
-    life = {"process_pid": 77, "parent_pid": 44, "parent_alive": True, "server_port": 1888}
-    monkeypatch.setattr(launcher, "_status", lambda port: life)
-    monkeypatch.setattr(launcher, "_inspect", inspect)
-    monkeypatch.setattr(launcher.time, "sleep", lambda delay: None)
-    launcher._wait_ready(SimpleNamespace(pid=33, poll=lambda: None), 1888)
-    assert seen == [55, 77]

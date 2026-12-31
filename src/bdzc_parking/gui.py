@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import threading
 import time
@@ -2153,32 +2152,7 @@ def run_gui(
     app.setWindowIcon(_app_icon())
     window = MainWindow(http_server, store)
     window.show()
-    # 让 BAT 通知 Qt 退出事件循环，沿用 app.main 的 finally 清理路径。
-    if os.name != "nt":
-        return app.exec()
-    import _winapi
-
-    try:
-        handle = _winapi.CreateEventW(0, True, False, f"Local\\bdzc_parking_exit_{os.getpid()}")
-    except OSError:
-        LOGGER.exception("Cannot create parking restart event")
-        return app.exec()
-
-    def check_exit_request() -> None:
-        """Poll without blocking the Qt event loop and leave normal cleanup to app.main."""
-        if _winapi.WaitForSingleObject(handle, 0) == 0:
-            timer.stop()
-            LOGGER.info("GUI restart requested by local launcher")
-            app.exit(0)
-
-    timer = QTimer(app)
-    timer.timeout.connect(check_exit_request)
-    timer.start(300)
-    try:
-        return app.exec()
-    finally:
-        timer.stop()
-        _winapi.CloseHandle(handle)
+    return app.exec()
 
 
 def _app_icon() -> QIcon:

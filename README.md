@@ -36,13 +36,9 @@ uv run bdzc_parking
 uv run python -m bdzc_parking
 ```
 
-Windows 现场可双击项目根目录的 [start_bdzc_parking.bat](start_bdzc_parking.bat)。该脚本会使用项目内 `config.json`，同步运行依赖，并启动无控制台窗口的 GUI。
+Windows 安装或更新依赖时先运行 `uv sync --frozen --no-dev`。日常双击 [start_bdzc_parking.bat](start_bdzc_parking.bat) 即可重启。脚本强制结束本项目的 GUI 进程树，清理同一虚拟环境中残留的 HTTP 监听子进程，确认配置端口可独占绑定后再启动。等待 30 秒仍未释放则报错退出，不会强杀占用端口的无关程序。强制结束可能中断正在处理的过车消息。
 
-首次从旧版升级，请先在系统托盘中退出旧程序。新版 BAT 会通知同一项目的 GUI 正常退出，等待旧进程结束。端口冲突或旧实例无响应时会报错，不会强杀其他程序。默认手动模式可以先打开 GUI 修改端口，再点击“开始 HTTP server”。
-
-无人值守时应设 `auto_start_server=true`，计划任务使用与 GUI 相同的 Windows 登录会话，运行 `start_bdzc_parking.bat --unattended`。脚本实测独占绑定后启动 GUI，核对新进程、监听 PID 和数据库健康。检查失败返回非零，详情见 `logs/restart.log`。已启动的 GUI 会保留，首次自动启动或后续重启失败后分别等待 5、10、20、40、60 秒重试，之后每次等 60 秒。可在 GUI 取消重试。
-
-运行 `start_bdzc_parking.bat --check` 只查看现有进程和 HTTP 状态。没有监听者时会测试能否独占绑定端口，不会重启或同步依赖。
+无人值守请设置 `auto_start_server=true`。首次自动启动或后续重启失败后，程序按 5、10、20、40、60 秒的间隔重试，此后每次等 60 秒，可在 GUI 取消。手动模式请在 GUI 中点击“开始 HTTP server”。
 
 程序运行期间会请求 Windows 保持系统和屏幕唤醒，避免无人值守时自动睡眠或熄屏影响接收、发送和查看状态。该机制不修改系统电源计划，不能阻止用户主动睡眠、合盖、断电、屏保或硬盘关闭策略；硬盘关闭请在现场 Windows 电源选项中配置。
 
