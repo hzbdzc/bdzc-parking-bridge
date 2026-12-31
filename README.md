@@ -10,7 +10,7 @@
 - 发送失败后在当前 service worker 内按 `1 / 5 / 10` 秒等待重试；第 4 次仍失败则写入 `dead_letter`。
 - 当前事件状态为 `pending / sending / sent / dead_letter / skipped / parse_error`。
 - 不需要自动发送的记录会保存为 `skipped`，并保留跳过原因；有 payload 的记录可在 GUI 里手动重发。
-- HTTP server 由父进程托管 Uvicorn 子进程，提供 `/livez`、`/status` 和图片访问；父进程退出后 HTTP 子进程会自动退出。
+- HTTP server 由父进程托管 Uvicorn 子进程，提供本机就绪检查、`/status` 和图片访问；父进程退出后 HTTP 子进程会自动退出。
 - service 层使用 3 个统一 worker 处理入站消息、发送、手动重发和清理任务；旧数据每小时自动清理，也可在 GUI 配置窗口手动触发。
 - SQLite 使用 WAL 和 busy timeout，数据库写入由 storage 层串行化。
 - GUI 支持开始/停止 HTTP server、查看记录详情、配置导入导出、模拟发送、手动重发、查看日志和清理旧数据。
@@ -38,7 +38,11 @@ uv run python -m bdzc_parking
 
 Windows 现场可双击项目根目录的 [start_bdzc_parking.bat](start_bdzc_parking.bat)。该脚本会使用项目内 `config.json`，同步运行依赖，并启动无控制台窗口的 GUI。
 
-启动后在 GUI 顶部点击 `HTTP server` 开始监听；也可以把 `auto_start_server` 配置为 `true`，让程序启动时自动开启。
+首次从旧版升级，请先在系统托盘中退出旧程序。新版 BAT 会通知同一项目的 GUI 正常退出，等待旧进程结束。端口冲突或旧实例无响应时会报错，不会强杀其他程序。默认手动模式可以先打开 GUI 修改端口，再点击“开始 HTTP server”。
+
+无人值守时应设 `auto_start_server=true`，计划任务使用与 GUI 相同的 Windows 登录会话，运行 `start_bdzc_parking.bat --unattended`。脚本实测独占绑定后启动 GUI，核对新进程、监听 PID 和数据库健康。检查失败返回非零，详情见 `logs/restart.log`。已启动的 GUI 会保留，首次自动启动或后续重启失败后分别等待 5、10、20、40、60 秒重试，之后每次等 60 秒。可在 GUI 取消重试。
+
+运行 `start_bdzc_parking.bat --check` 只查看现有进程和 HTTP 状态。没有监听者时会测试能否独占绑定端口，不会重启或同步依赖。
 
 程序运行期间会请求 Windows 保持系统和屏幕唤醒，避免无人值守时自动睡眠或熄屏影响接收、发送和查看状态。该机制不修改系统电源计划，不能阻止用户主动睡眠、合盖、断电、屏保或硬盘关闭策略；硬盘关闭请在现场 Windows 电源选项中配置。
 
@@ -57,11 +61,12 @@ Windows 现场可双击项目根目录的 [start_bdzc_parking.bat](start_bdzc_pa
 - `max_event_age_seconds`：过车时间相对接收时间超过该秒数时跳过自动发送。
 - `db_path`、`log_path`：SQLite 数据库和日志文件路径。
 
-日志默认写入 `logs/bdzc_parking.log`，超过 10MB 自动轮转，保留最近 5 个历史文件。
+日志默认写入 `logs/bdzc_parking.log`，达到 2 MB 时轮转，历史文件保留 180 天。出现启动超时可依次查找 `HTTP bind OK`、`HTTP entering event loop` 和 `HTTP server started`，区分绑定、初始化与就绪检查阶段。
 
 ## 运维接口
 
-- `GET /livez`：只检查 HTTP 子进程本身是否存活。
+- `GET /admin/ready` 仅供本机检查父子进程 PID，不访问数据库。
+- 本机守护线程使用 `GET /status?probe=1` 检查运行状态和数据库可用性，跳过历史记录统计。
 - `GET /status`：返回 HTTP 生命周期、service worker、队列、数据库健康、最近成功发送时间、死信积压和数据库大小。
 - 图片访问路径由 `external_url_base` 的 path 部分决定，例如 `https://example.com/parking-images` 对应 `/parking-images/<文件名>`。
 

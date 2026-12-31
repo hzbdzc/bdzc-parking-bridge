@@ -299,7 +299,7 @@ def test_health_guard_restarts_dead_child(monkeypatch: pytest.MonkeyPatch, tmp_p
 
     monkeypatch.setattr(manager.server, "_start_child", lambda: AliveProcess())
     stop_ports: list[int | None] = []
-    monkeypatch.setattr(manager.server, "_request_child_stop", stop_ports.append)
+    monkeypatch.setattr(manager.server, "_request_child_stop", lambda port, pid: stop_ports.append(port))
     try:
         with manager.server._lock:
             manager.server._process = DeadProcess()
@@ -344,7 +344,7 @@ def test_status_failures_restart_child(monkeypatch: pytest.MonkeyPatch, tmp_path
     replacement = AliveProcess(333)
     monkeypatch.setattr(manager.server, "_start_child", lambda: replacement)
     stop_ports: list[int | None] = []
-    monkeypatch.setattr(manager.server, "_request_child_stop", stop_ports.append)
+    monkeypatch.setattr(manager.server, "_request_child_stop", lambda port, pid: stop_ports.append(port))
     monkeypatch.setattr(http_server_module, "_probe_status", lambda port: (False, "forced", {}))
     try:
         with manager.server._lock:
@@ -446,13 +446,14 @@ def test_start_child_cleans_started_process_when_ready_fails(
         "_wait_child_ready",
         lambda _process, _port: (_ for _ in ()).throw(TimeoutError("ready failed")),
     )
-    monkeypatch.setattr(manager.server, "_request_child_stop", stop_ports.append)
+    monkeypatch.setattr(manager.server, "_request_child_stop", lambda port, pid: stop_ports.append(port))
 
     with pytest.raises(TimeoutError):
         manager.server._start_child()
 
     assert process.started is True
-    assert stop_ports == [manager.config.listen_port]
+    # 未确认归属前不能向端口发送 shutdown，避免关掉冲突的旧实例。
+    assert stop_ports == []
     assert process.kill_count == 1
     assert process.close_count == 1
 
@@ -495,7 +496,7 @@ def test_restart_child_discards_replacement_if_stop_was_requested(
         return replacement
 
     monkeypatch.setattr(manager.server, "_start_child", fake_start_child)
-    monkeypatch.setattr(manager.server, "_request_child_stop", stop_ports.append)
+    monkeypatch.setattr(manager.server, "_request_child_stop", lambda port, pid: stop_ports.append(port))
     with manager.server._lock:
         manager.server._process = old_process
         manager.server._lifecycle.desired_running = True

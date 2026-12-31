@@ -50,13 +50,15 @@ _HTTP_REQUEST_QUEUE_SIZE = 128
 _IMAGE_RATE_LIMIT_PER_MINUTE = 60
 _IMAGE_RATE_LIMIT_BURST = 20
 _IMAGE_RATE_LIMIT_STALE_SECONDS = 600.0
-_SERVER_START_TIMEOUT_SECONDS = 8.0
+_SERVER_START_TIMEOUT_SECONDS = 15.0
 _SERVER_STOP_GRACE_SECONDS = 1.0
 _SERVER_KILL_TIMEOUT_SECONDS = 1.0
 _PROCESS_HEALTH_CHECK_INTERVAL_SECONDS = 1.0
 _STATUS_HEALTH_CHECK_INTERVAL_SECONDS = 10.0
 _HEALTH_CHECK_TIMEOUT_SECONDS = 3.0
 _HEALTH_FAILURE_THRESHOLD = 2
+_RETRY_INITIAL_SECONDS = 5.0
+_RETRY_MAX_SECONDS = 60.0
 _ADMIN_TASK_LIMIT = 100
 _ADMIN_TASK_TTL_SECONDS = 30 * 60.0
 _ADMIN_TASK_TIMEOUT_SECONDS = 180.0
@@ -125,6 +127,7 @@ class _LifecycleState:
     def mark_stopping(self) -> None:
         """Record that a normal stop was requested."""
         self.state = "stopping"
+        self.desired_running = False
         self.state_changed_monotonic = time.monotonic()
 
     def mark_stopped(self) -> None:
@@ -246,11 +249,15 @@ class BridgeHTTPServer:
         """Store configuration and initialize lifecycle state."""
         self.config = config
         self._lock = threading.RLock()
+        # Serialize process replacement and stop without holding the GUI snapshot lock.
+        self._transition = threading.Lock()
         self._lifecycle = _LifecycleState()
         self._mp_context = multiprocessing.get_context("spawn")
         self._process: multiprocessing.Process | None = None
         self._parent_stop_event = threading.Event()
         self._health_thread: threading.Thread | None = None
+        self._retry_delay = _RETRY_INITIAL_SECONDS
+        self._retry_at = 0.0
         self._health_failure_count = 0
         self._last_probe_at = ""
         self._last_probe_error = ""
@@ -264,25 +271,33 @@ class BridgeHTTPServer:
 
     def start(self) -> None:
         """Start the HTTP child process and the parent health guard."""
+        with self._transition:
+            self._start()
+
+    def _start(self) -> None:
+        """Start once, or arm the supervisor if automatic startup fails."""
         if int(self.config.listen_port) <= 0:
             raise ValueError("listen_port must be a fixed port greater than 0")
 
         with self._lock:
-            if self._lifecycle.state in {"starting", "running"} and _process_alive(self._process):
+            if self.is_running:
                 self._ensure_health_thread_locked()
                 return
+            self._retry_at = 0.0
+            self._retry_delay = _RETRY_INITIAL_SECONDS
             self._lifecycle.mark_starting()
             self._parent_stop_event.clear()
 
-        process: multiprocessing.Process | None = None
         try:
             process = self._start_child()
         except Exception as exc:
-            if process is not None:
-                self._stop_child_process(process)
             with self._lock:
                 self._process = None
                 self._lifecycle.mark_failed(f"start failed: {type(exc).__name__}: {exc}")
+                self._lifecycle.desired_running = self.config.auto_start_server
+                if self._lifecycle.desired_running:
+                    self._schedule_retry_locked()
+                    self._ensure_health_thread_locked()
             raise
 
         with self._lock:
@@ -294,22 +309,25 @@ class BridgeHTTPServer:
         LOGGER.info("HTTP server started on %s:%s child_pid=%s", _LISTEN_HOST, self.config.listen_port, process.pid)
 
     def stop(self) -> None:
-        """Stop the HTTP child process and the parent health guard."""
-        with self._lock:
-            self._lifecycle.desired_running = False
-            if self._lifecycle.state in {"starting", "running", "restarting", "failed"}:
-                self._lifecycle.mark_stopping()
-            process = self._process
-            port = self._lifecycle.server_port
-
-        self._request_child_stop(port)
-        self._stop_child_process(process)
+        """Cancel pending retries before waiting for any in-progress replacement."""
         self._parent_stop_event.set()
-        self._join_health_thread()
-
-        with self._lock:
-            self._process = None
-            self._lifecycle.mark_stopped()
+        with self._transition:
+            with self._lock:
+                self._parent_stop_event.set()
+                self._lifecycle.mark_stopping()
+                process = self._process
+                port = self._lifecycle.server_port
+                guard = self._health_thread
+                self._health_thread = None
+            if _process_alive(process):
+                self._request_child_stop(port, process.pid)
+            self._stop_child_process(process)
+            with self._lock:
+                self._process = None
+                self._retry_at = 0.0
+                self._lifecycle.mark_stopped()
+        if guard is not None and guard is not threading.current_thread():
+            guard.join(timeout=2)
         LOGGER.info("HTTP server stopped")
 
     def refresh(self, reason: str = "configuration changed") -> None:
@@ -324,7 +342,9 @@ class BridgeHTTPServer:
     def get_lifecycle_snapshot(self) -> dict[str, object]:
         """Return HTTP server lifecycle status for GUI."""
         with self._lock:
-            return self._lifecycle.snapshot(_process_alive(self._process))
+            snapshot = self._lifecycle.snapshot(_process_alive(self._process))
+            snapshot["retry_pending"] = self._lifecycle.state == "failed" and self._retry_at > 0
+            return snapshot
 
     def get_runtime_snapshot(self) -> dict[str, object]:
         """Return parent-side supervisor health metrics."""
@@ -387,7 +407,7 @@ class BridgeHTTPServer:
         return port
 
     def _start_child(self) -> multiprocessing.Process:
-        """Spawn the child process and wait until /status is reachable."""
+        """Spawn the child and verify its PID using the loopback readiness endpoint."""
         process = self._mp_context.Process(
             target=_run_http_child,
             name="bdzc-parking-http",
@@ -398,24 +418,33 @@ class BridgeHTTPServer:
         try:
             self._wait_child_ready(process, int(self.config.listen_port))
         except Exception:
-            self._request_child_stop(int(self.config.listen_port))
+            # Before readiness we do not know which process owns this port.
+            # Clean up only the new process handle, never POST to a foreign listener.
             self._stop_child_process(process)
             raise
         return process
 
     def _wait_child_ready(self, process: multiprocessing.Process, port: int) -> None:
-        """Wait until the child process answers the /status route."""
+        """Wait until this child answers the lightweight readiness request."""
         deadline = time.monotonic() + _SERVER_START_TIMEOUT_SECONDS
         last_error = "not probed"
         while time.monotonic() < deadline:
             if not _process_alive(process):
                 raise OSError(f"child process exited before ready: {last_error}")
-            reached, error = _probe_status_reachable(port)
+            if self._parent_stop_event.is_set():
+                raise InterruptedError("HTTP startup cancelled")
+            reached, error = _probe_ready(port, process.pid)
             if reached:
                 return
             last_error = error
             time.sleep(0.05)
         raise TimeoutError(f"HTTP child did not become ready in time: {last_error}")
+
+    def _schedule_retry_locked(self) -> None:
+        """Schedule recovery without repeatedly starting a new process every second."""
+        LOGGER.warning("HTTP retry in %.0fs", self._retry_delay)
+        self._retry_at = time.monotonic() + self._retry_delay
+        self._retry_delay = min(_RETRY_MAX_SECONDS, self._retry_delay * 2)
 
     def _ensure_health_thread_locked(self) -> None:
         """Start the parent-side health guard if needed."""
@@ -428,17 +457,12 @@ class BridgeHTTPServer:
         )
         self._health_thread.start()
 
-    def _join_health_thread(self) -> None:
-        """Join the health guard after shutdown."""
-        thread = self._health_thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=2)
-        self._health_thread = None
-
     def _health_loop(self) -> None:
         """Probe child process health and restart it when needed."""
         next_status_probe_at = time.monotonic() + _STATUS_HEALTH_CHECK_INTERVAL_SECONDS
         while not self._parent_stop_event.wait(_PROCESS_HEALTH_CHECK_INTERVAL_SECONDS):
+            if threading.current_thread() is not self._health_thread:
+                return
             try:
                 now = time.monotonic()
                 probe_status = now >= next_status_probe_at
@@ -454,6 +478,10 @@ class BridgeHTTPServer:
         with self._lock:
             if not self._lifecycle.desired_running:
                 return False
+            if self._lifecycle.state in {"starting", "stopping", "restarting"}:
+                return False
+            if time.monotonic() < self._retry_at:
+                return False
             process = self._process
             port = self._lifecycle.server_port
             if process is None or not _process_alive(process):
@@ -465,7 +493,7 @@ class BridgeHTTPServer:
                 self._last_probe_error = "child port is unknown"
                 restart_reason = "child port is unknown"
         if restart_reason:
-            self._restart_child(restart_reason, request_old_shutdown=False)
+            self._restart_child(restart_reason, request_old_shutdown=False, expected=process)
             return True
         if not probe_status:
             return False
@@ -473,6 +501,8 @@ class BridgeHTTPServer:
         assert port is not None
         ok, error, payload = _probe_status(port)
         with self._lock:
+            if self._process is not process or not self._lifecycle.desired_running:
+                return False
             self._last_probe_at = iso_now()
             self._last_status_payload = dict(payload)
             if ok:
@@ -483,42 +513,58 @@ class BridgeHTTPServer:
             self._last_probe_error = error
             if self._health_failure_count < _HEALTH_FAILURE_THRESHOLD:
                 return False
-        self._restart_child(f"/status failed: {error}")
+        self._restart_child(f"/status failed: {error}", expected=process)
         return True
 
-    def _restart_child(self, reason: str, request_old_shutdown: bool = True) -> None:
+    def _restart_child(self, reason: str, request_old_shutdown: bool = True, *, expected: Any = None) -> None:
+        """Discard stale probe results if the GUI already stopped or replaced the child."""
+        with self._transition:
+            if self._parent_stop_event.is_set() or (expected is not None and self._process is not expected):
+                return
+            self._replace_child(reason, request_old_shutdown)
+
+    def _replace_child(self, reason: str, request_old_shutdown: bool) -> None:
         """Replace the child process after a health failure."""
         with self._lock:
             if not self._lifecycle.desired_running:
+                return
+            if self._lifecycle.state in {"starting", "stopping", "restarting"} or time.monotonic() < self._retry_at:
+                return
+            if not request_old_shutdown and _process_alive(self._process) and self._lifecycle.server_port is not None:
                 return
             old_process = self._process
             old_port = self._lifecycle.server_port
             self._lifecycle.mark_restarting(reason)
 
         LOGGER.warning("restarting HTTP server, reason: %s", reason)
-        if request_old_shutdown:
-            self._request_child_stop(old_port)
+        if request_old_shutdown and _process_alive(old_process):
+            self._request_child_stop(old_port, old_process.pid)
         self._stop_child_process(old_process)
         with self._lock:
             self._process = None
+            if not self._lifecycle.desired_running or self._parent_stop_event.is_set():
+                return
 
         try:
             process = self._start_child()
         except Exception as exc:
             with self._lock:
-                if self._lifecycle.desired_running:
+                if self._lifecycle.desired_running and not self._parent_stop_event.is_set():
                     self._lifecycle.mark_failed(f"restart failed: {type(exc).__name__}: {exc}")
+                    self._schedule_retry_locked()
                 self._process = None
             LOGGER.exception("failed to restart HTTP child")
             return
 
         should_discard = False
         with self._lock:
-            if not self._lifecycle.desired_running:
+            if not self._lifecycle.desired_running or self._parent_stop_event.is_set():
                 should_discard = True
             else:
                 self._process = process
                 self._lifecycle.restart_count += 1
+                self._retry_delay = _RETRY_INITIAL_SECONDS
+                self._retry_at = 0.0
                 self._lifecycle.mark_running(int(self.config.listen_port), process.pid)
                 self._health_failure_count = 0
                 self._last_probe_error = ""
@@ -527,7 +573,7 @@ class BridgeHTTPServer:
                 "discarding restarted HTTP child pid=%s because stop was requested",
                 getattr(process, "pid", None),
             )
-            self._request_child_stop(int(self.config.listen_port))
+            self._request_child_stop(int(self.config.listen_port), process.pid)
             self._stop_child_process(process)
             return
         with self._lock:
@@ -539,11 +585,14 @@ class BridgeHTTPServer:
             restart_count,
         )
 
-    def _request_child_stop(self, port: int | None) -> None:
+    def _request_child_stop(self, port: int | None, child_pid: int) -> None:
         """Ask the child process to stop through the loopback admin API."""
         if port is None:
             return
         try:
+            ready, _ = _probe_ready(port, child_pid)
+            if not ready:
+                return
             _request_json(
                 "POST",
                 f"http://{_PROBE_HOST}:{int(port)}/admin/shutdown",
@@ -681,6 +730,7 @@ class _ChildHTTPApp:
         self.server_port = server_port
         self.parent_pid = parent_pid
         self.process_pid = os.getpid()
+        self._status_task: asyncio.Task[Response] | None = None
         self.stats = _RuntimeStats()
         self.admin_tasks = _AdminTaskRegistry()
         self.image_limiter = _ImageRateLimiter(
@@ -707,8 +757,31 @@ class _ChildHTTPApp:
     async def _handle_get(self, request: Request) -> Response:
         """Route GET requests to /status, admin task state, images, or 404."""
         path = request.url.path
+        if path == "/admin/ready":
+            if not self._is_loopback_request(request):
+                return _json_response(403, {"status": "error"})
+            return _json_response(200, {"child": self.process_pid, "parent": self.parent_pid})
         if path == "/status":
-            return self._handle_status()
+            # The guard checks database availability but skips historical aggregates.
+            if request.query_params.get("probe") == "1" and self._is_loopback_request(request):
+                return await asyncio.to_thread(self._handle_status, False)
+            # SQLite and the store lock must never block the HTTP event loop.
+            started = time.monotonic()
+            if self._status_task is None or self._status_task.done():
+                self._status_task = asyncio.create_task(asyncio.to_thread(self._handle_status))
+            # Share one in-flight snapshot. Never queue more work behind a blocked store.
+            try:
+                response = await asyncio.wait_for(asyncio.shield(self._status_task), timeout=2.5)
+            except asyncio.TimeoutError:
+                LOGGER.warning("status snapshot pending >2.5s pid=%s", self.process_pid)
+                return _json_response(503, {
+                    "status": "error", "db_ok": False, "db_error_kind": "snapshot_timeout",
+                    "http_server": self._runtime_payload(),
+                })
+            elapsed = time.monotonic() - started
+            if elapsed >= 0.5:
+                LOGGER.warning("slow /status pid=%s elapsed=%.2fs", self.process_pid, elapsed)
+            return response
         if path.startswith("/admin/tasks/"):
             if not self._is_loopback_request(request):
                 return _json_response(403, {"status": "error", "message": "admin endpoint requires loopback"})
@@ -729,10 +802,12 @@ class _ChildHTTPApp:
             return await self._handle_admin_cleanup(request)
         return await self._handle_ingress(request)
 
-    def _handle_status(self) -> Response:
+    def _handle_status(self, include_stats: bool = True) -> Response:
         """Build and return child-local business health."""
         try:
+            started = time.monotonic()
             runtime = self.service.get_runtime_snapshot()
+            runtime_done = time.monotonic()
             try:
                 db_health = self.service.get_database_health()
             except Exception:
@@ -745,7 +820,13 @@ class _ChildHTTPApp:
             db_ok = bool(db_health.get("ok"))
             db_error_kind = str(db_health.get("kind") or "")
             db_error_message = str(db_health.get("message") or "")
-            database = self.service.get_status_snapshot() if db_ok else {}
+            probe_done = time.monotonic()
+            database = self.service.get_status_snapshot() if db_ok and include_stats else {}
+            stats_done = time.monotonic()
+            if stats_done - started > 0.45:
+                LOGGER.warning("slow status pid=%s runtime=%.3fs db_probe=%.3fs db_stats=%.3fs",
+                               self.process_pid, runtime_done - started, probe_done - runtime_done,
+                               stats_done - probe_done)
             payload = {
                 "status": "ok" if db_ok else "error",
                 "time": iso_now(),
@@ -1053,7 +1134,7 @@ class _RequestLimitMiddleware(BaseHTTPMiddleware):
 
     def _log_request(self, request: Request, response: Response, started_at: float) -> None:
         """Log non-successful probe requests for diagnostics."""
-        if request.method == "GET" and request.url.path == "/status" and response.status_code < 400:
+        if request.method == "GET" and request.url.path in {"/status", "/admin/ready"} and response.status_code < 400:
             return
         LOGGER.debug(
             "HTTP request request_id=%s client=%s method=%s path=%s status=%s request_bytes=%s elapsed_ms=%.1f",
@@ -1120,6 +1201,7 @@ def _run_http_child(config: AppConfig, settings: _ServerSettings, parent_pid: in
     try:
         listen_socket = _bind_socket(_LISTEN_HOST, int(config.listen_port), settings.request_queue_size)
         server_port = int(listen_socket.getsockname()[1])
+        LOGGER.info("HTTP bind OK pid=%s port=%s; initializing store", os.getpid(), server_port)
         store = EventStore(config.db_path)
         service = ParkingBridgeService(config, store, PartnerClient(config))
         child_app = _ChildHTTPApp(config, settings, store, service, server_port, parent_pid)
@@ -1138,6 +1220,7 @@ def _run_http_child(config: AppConfig, settings: _ServerSettings, parent_pid: in
         server = uvicorn.Server(uvicorn_config)
         child_app.set_server(server)
         _start_parent_sentinel_watcher(server, parent_pid)
+        LOGGER.info("HTTP entering event loop pid=%s port=%s", os.getpid(), server_port)
         server.run(sockets=[listen_socket])
     except BaseException:
         LOGGER.exception("HTTP child failed")
@@ -1243,6 +1326,11 @@ def _build_control_snapshot(
     elif state == "failed":
         display_text = "故障"
         severity = "error"
+        if lifecycle.get("desired_running") and lifecycle.get("retry_pending"):
+            display_state = "retry_pending"
+            display_text = "启动失败，等待自动重试"
+            primary_action = "stop"
+            button_text = "取消自动重试"
     return {
         "display_state": display_state,
         "display_text": display_text,
@@ -1276,7 +1364,7 @@ def _probe_status(port: int) -> tuple[bool, str, dict[str, object]]:
     try:
         status_code, payload = _request_json(
             "GET",
-            f"http://{_PROBE_HOST}:{int(port)}/status",
+            f"http://{_PROBE_HOST}:{int(port)}/status?probe=1",
             timeout=_HEALTH_CHECK_TIMEOUT_SECONDS,
         )
     except Exception as exc:
@@ -1290,13 +1378,15 @@ def _probe_status(port: int) -> tuple[bool, str, dict[str, object]]:
     return True, "", payload
 
 
-def _probe_status_reachable(port: int) -> tuple[bool, str]:
-    """Return whether /status is reachable, regardless of business health."""
+def _probe_ready(port: int, child_pid: int) -> tuple[bool, str]:
+    """Match both process IDs before accepting readiness or requesting shutdown."""
     try:
-        _request_json("GET", f"http://{_PROBE_HOST}:{int(port)}/status", timeout=0.5)
+        code, data = _request_json("GET", f"http://{_PROBE_HOST}:{port}/admin/ready", timeout=0.75)
+        if code != 200 or data.get("parent") != os.getpid() or not data.get("child"):
+            return False, "unexpected HTTP owner or response"
+        if data["child"] != child_pid:
+            return False, "unexpected HTTP child PID"
         return True, ""
-    except urllib.error.HTTPError as exc:
-        return exc.code in {200, 503}, f"HTTP {exc.code}"
     except Exception as exc:
         return False, f"{type(exc).__name__}: {exc}"
 
