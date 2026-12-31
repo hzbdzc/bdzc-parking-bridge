@@ -2102,6 +2102,7 @@ def _http_server_is_active(control: dict[str, object]) -> bool:
         "running",
         "degraded",
         "restarting",
+        "retry_pending",
         "stopping",
     }
 
