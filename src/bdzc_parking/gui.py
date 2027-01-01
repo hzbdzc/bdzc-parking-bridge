@@ -1325,6 +1325,17 @@ class MainWindow(QMainWindow):
         )
         return result == QMessageBox.StandardButton.Yes
 
+    def _confirm_stop_server(self) -> bool:
+        """弹出停止 HTTP server 的确认警告。"""
+        result = QMessageBox.warning(
+            self,
+            "确认停止 HTTP server",
+            "停止 HTTP server 将中断外部图片访问和海康上报接收。是否继续？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return result == QMessageBox.StandardButton.Yes
+
     def _exit_from_tray(self) -> None:
         """通过托盘菜单直接退出程序。"""
         self._force_close = True
@@ -1705,6 +1716,9 @@ class MainWindow(QMainWindow):
         action = str(control.get("primary_action") or "none")
         if action == "none":
             self._update_buttons()
+            return
+
+        if action == "stop" and not self._confirm_stop_server():
             return
 
         self.server_button.setEnabled(False)

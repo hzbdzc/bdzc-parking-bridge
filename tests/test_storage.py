@@ -164,6 +164,41 @@ def test_list_events_supports_pagination_and_total_count(tmp_path: Path) -> None
     assert second_page[-1]["id"] == 1
 
 
+def test_status_snapshot_last_success_uses_composite_index(tmp_path: Path) -> None:
+    """最近成功时间查询应直接读取组合索引且不产生临时排序。"""
+    store = EventStore(tmp_path / "events.sqlite3")
+    with store._connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO events (event_key, received_at, updated_at, status)
+            VALUES ('older-sent', '2026-04-12T06:33:55', '2026-04-12T06:33:56', 'sent')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO events (event_key, received_at, updated_at, status)
+            VALUES ('newer-sent', '2026-04-12T06:33:57', '2026-04-12T06:33:58', 'sent')
+            """
+        )
+        plan_rows = conn.execute(
+            """
+            EXPLAIN QUERY PLAN
+            SELECT updated_at
+            FROM events
+            WHERE status = 'sent'
+            ORDER BY updated_at DESC, id DESC
+            LIMIT 1
+            """
+        ).fetchall()
+
+    plan = " ".join(str(row["detail"]) for row in plan_rows)
+    snapshot = store.get_status_snapshot()
+
+    assert "USING COVERING INDEX idx_events_status_updated_id" in plan
+    assert "TEMP B-TREE" not in plan
+    assert snapshot["last_success_sent_at"] == "2026-04-12T06:33:58"
+
+
 def test_event_list_signature_changes_when_visible_row_changes(tmp_path: Path) -> None:
     """轻量列表签名应随当前页可见记录版本变化。"""
     store = EventStore(tmp_path / "events.sqlite3")
@@ -287,16 +322,21 @@ def test_init_db_migrates_legacy_events_table(tmp_path: Path, caplog) -> None:
     row = store.list_events()[0]
     with sqlite3.connect(db_path) as conn:
         columns = {item[1] for item in conn.execute("PRAGMA table_info(events)").fetchall()}
-        index_row = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_events_status_id'"
-        ).fetchone()
+        index_names = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            ).fetchall()
+        }
 
     assert row["event_key"] == "legacy-event"
     assert "status" in columns
     assert "last_error" in columns
-    assert index_row is not None
+    assert "idx_events_status_id" in index_names
+    assert "idx_events_status_updated_id" in index_names
     assert "database schema changed: added events.status" in caplog.text
     assert "database schema changed: created index idx_events_status_id" in caplog.text
+    assert "database schema changed: created index idx_events_status_updated_id" in caplog.text
 
 
 def test_migrate_raw_request_files_by_date_moves_root_files_and_updates_database(tmp_path: Path) -> None:

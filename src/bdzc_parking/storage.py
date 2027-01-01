@@ -658,10 +658,22 @@ class EventStore:
 
     def _ensure_indexes(self, conn: sqlite3.Connection) -> None:
         """在字段补齐后创建查询性能依赖的索引。"""
-        if _index_exists(conn, "idx_events_status_id"):
-            return
-        conn.execute("CREATE INDEX idx_events_status_id ON events(status, id)")
-        LOGGER.info("database schema changed: created index idx_events_status_id")
+        indexes = (
+            (
+                "idx_events_status_id",
+                "CREATE INDEX idx_events_status_id ON events(status, id)",
+            ),
+            (
+                "idx_events_status_updated_id",
+                "CREATE INDEX idx_events_status_updated_id "
+                "ON events(status, updated_at DESC, id DESC)",
+            ),
+        )
+        for name, sql in indexes:
+            if _index_exists(conn, name):
+                continue
+            conn.execute(sql)
+            LOGGER.info("database schema changed: created index %s", name)
 
     def _create_events_table(self, conn: sqlite3.Connection) -> None:
         """创建当前版本完整 events 表。"""
